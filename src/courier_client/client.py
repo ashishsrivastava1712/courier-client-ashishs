@@ -1,5 +1,5 @@
 """
-Milestone: M7 - Retries and Exponential Backoff Integration
+Milestone: M8 - Lazy Pagination Iterator
 Author: Ashish Srivastava
 Date: 2026-12-12
 
@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import asdict
 from datetime import date
 from typing import Any, Self
@@ -276,3 +276,34 @@ class FastShipClient:
         """Cancel a shipment via DELETE /shipments/{awb}."""
         response = self._request("DELETE", f"/shipments/{awb}", awb=awb)
         return response.status_code in (200, 204)
+
+    def iter_shipments(
+        self,
+        status: str | None = None,
+        page_size: int = 100,
+    ) -> Iterator[Shipment]:
+        """Lazily yield `Shipment` objects across all API pages using constant memory.
+
+        Using Python's `yield` keyword turns this method into a generator: instead of
+        fetching 50,000 rows into RAM upfront, it calls `list_shipments()` one page
+        at a time as the caller consumes items, stopping when `next_page` is None
+        or no more items remain within `total`.
+        """
+        page = 1
+        seen_count = 0
+
+        while True:
+            result = self.list_shipments(status=status, page=page, page_size=page_size)
+            if not result.shipments:
+                break
+
+            # `yield from` delegates item-by-item emission from each fetched page.
+            yield from result.shipments
+
+            seen_count += len(result.shipments)
+            if result.next_page is not None:
+                page = result.next_page
+                continue
+            if len(result.shipments) < page_size or seen_count >= result.total:
+                break
+            page += 1
