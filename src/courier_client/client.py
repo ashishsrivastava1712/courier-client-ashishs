@@ -1,10 +1,10 @@
 """
-Milestone: M3 - Create a Shipment (POST with JSON and Idempotency-Key)
+Milestone: M4 - Track a Shipment
 Author: Ashish Srivastava
 Date: 2026-12-12
 
-Extends FastShipClient with typed shipment booking (`create_shipment`) using
-`ShipmentRequest` and `Shipment` from `models.py`.
+Adds `track(awb)` to retrieve live event milestones for a parcel and translate
+HTTP 404 responses into `ShipmentNotFound` (`errors.py`) and `Tracking` (`models.py`).
 """
 
 from __future__ import annotations
@@ -12,11 +12,26 @@ from __future__ import annotations
 import os
 from dataclasses import asdict
 from datetime import date
-from typing import Self
+from typing import Any, Self
 
 import requests
 
-from .models import Shipment, ShipmentRequest
+from .errors import ShipmentNotFound
+from .models import Shipment, ShipmentRequest, Tracking
+
+
+def _extract_last_event(data: dict[str, Any]) -> str:
+    """Resolve human-readable latest tracking event from either `events` or `last_event`."""
+    if "events" in data and isinstance(data["events"], list) and data["events"]:
+        latest = data["events"][-1]
+        if isinstance(latest, dict):
+            note = str(latest.get("note", "")).strip()
+            location = str(latest.get("location", "")).strip()
+            if note and location:
+                return f"{note} at {location}"
+            return note or location or "No tracking events"
+        return str(latest)
+    return str(data.get("last_event", "No tracking events"))
 
 
 class FastShipClient:
@@ -32,7 +47,7 @@ class FastShipClient:
         token: str | None = None,
         timeout: float | tuple[float, float] = DEFAULT_TIMEOUT,
     ) -> None:
-        """Initialize the reusable requests.Session with Bearer auth and defaults."""
+        """Initialize client session, headers, and explicit connect/read timeout."""
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
 
@@ -58,23 +73,23 @@ class FastShipClient:
         base_url: str = DEFAULT_BASE_URL,
         timeout: float | tuple[float, float] = DEFAULT_TIMEOUT,
     ) -> FastShipClient:
-        """Build a FastShipClient loading FASTSHIP_TOKEN from environment variables."""
+        """Factory helper reading FASTSHIP_TOKEN from environment variables."""
         return cls(base_url=base_url, timeout=timeout)
 
     def get_masked_token(self) -> str:
-        """Return masked credentials so raw tokens are never logged or printed."""
+        """Return masked token indicator safe for terminal printing."""
         return "********"
 
     def close(self) -> None:
-        """Close the underlying requests.Session connection pool."""
+        """Close the underlying requests.Session."""
         self.session.close()
 
     def __enter__(self) -> Self:
-        """Enter the context manager and return this FastShipClient instance."""
+        """Enter context manager block returning self."""
         return self
 
     def __exit__(self, *args: object) -> None:
-        """Close session resources cleanly on exit from a `with` statement."""
+        """Ensure requests.Session closes when leaving the `with` block."""
         self.close()
 
     def create_shipment(
@@ -82,12 +97,7 @@ class FastShipClient:
         request: ShipmentRequest,
         idempotency_key: str,
     ) -> Shipment:
-        """Book a new shipment via POST /shipments using `ShipmentRequest` (`models.py`).
-
-        `asdict(request)` converts the dataclass into a plain dictionary, and
-        converting `cod_amount` to `str` ensures exact decimal JSON serialization.
-        Attaches `Idempotency-Key` so retries never create duplicate parcels.
-        """
+        """Send POST /shipments with `ShipmentRequest` JSON and Idempotency-Key."""
         payload = asdict(request)
         payload["cod_amount"] = str(request.cod_amount)
 
@@ -110,4 +120,23 @@ class FastShipClient:
             awb=data["awb"],
             status=data["status"],
             eta=date.fromisoformat(eta_raw),
+        )
+
+    def track(self, awb: str) -> Tracking:
+        """Fetch GET /shipments/{awb} and map JSON payload into `Tracking` (`models.py`).
+
+        Raises `ShipmentNotFound` (`errors.py`) when FastShip responds HTTP 404.
+        """
+        response = self.session.get(
+            f"{self.base_url}/shipments/{awb}",
+            timeout=self.timeout,
+        )
+        if response.status_code == 404:
+            raise ShipmentNotFound(awb)
+        response.raise_for_status()
+        data = response.json()
+        return Tracking(
+            awb=data["awb"],
+            status=data["status"],
+            last_event=_extract_last_event(data),
         )

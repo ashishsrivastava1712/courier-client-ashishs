@@ -1,11 +1,10 @@
 """
-Milestone: M3 - Shipment Request and Response Models
+Milestone: M4 - Shipment Tracking Models
 Author: Ashish Srivastava
 Date: 2026-12-12
 
-Defines strongly typed dataclasses representing FastShip JSON request bodies and
-response payloads so client methods convert dictionaries at the HTTP boundary and
-downstream application code works strictly with typed Python objects.
+Defines typed dataclasses for shipment booking payloads and tracking responses,
+isolating raw API dictionary keys from application callers.
 """
 
 from dataclasses import dataclass
@@ -13,10 +12,9 @@ from datetime import date
 from decimal import Decimal
 
 
-# @dataclass auto-generates __init__, __repr__, and __eq__ from type annotations.
 @dataclass
 class ShipmentRequest:
-    """Request payload required by POST /shipments to book a new courier parcel."""
+    """Request payload serialized into JSON for POST /shipments."""
 
     order_id: str
     consignee: str
@@ -28,8 +26,17 @@ class ShipmentRequest:
 
 @dataclass
 class Shipment:
-    """Typed shipment booking summary returned by FastShip create/list calls."""
+    """Booked parcel metadata returned after shipment creation or listing."""
 
     awb: str
     status: str
     eta: date
+
+
+@dataclass
+class Tracking:
+    """Parsed live tracking snapshot returned by FastShipClient.track()."""
+
+    awb: str
+    status: str
+    last_event: str
