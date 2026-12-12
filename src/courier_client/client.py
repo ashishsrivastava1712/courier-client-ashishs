@@ -98,6 +98,11 @@ class FastShipClient:
             timeout=self.timeout,
         )
         response.raise_for_status()
+        if response.status_code != 201:
+            raise requests.HTTPError(
+                f"Expected HTTP 201, received {response.status_code}",
+                response=response,
+            )
 
         data = response.json()
         eta_raw = data.get("eta") or data["estimated_delivery"]
