@@ -3,20 +3,27 @@ Milestone: M6 - Centralized FastShip Exception Hierarchy
 Author: Ashish Srivastava
 Date: 2026-12-12
 
-Translates raw HTTP status codes and requests transport failures into a single
-domain exception hierarchy rooted at CourierError. Centralizing these classes
-guarantees callers catch CourierError subclasses instead of inspecting raw HTTP
-status codes or requests.RequestException internals.
+This file lists every error that our client can raise. FastShip reports problems with
+HTTP status codes such as 404 or 429, and the `requests` library reports network
+problems with its own exceptions. Callers should not have to know about either.
+Here we give each problem a clear Python name, and all of them share one parent class,
+CourierError. A caller can write `except CourierError` to catch everything from us.
+
+It is a separate file so that client.py, retry.py and cli.py can all raise and catch
+the same classes, and so that users can import them from the package directly.
+client._raise_api_error() turns HTTP status codes into these classes, and
+retry.request_with_retry() turns network failures into them.
 """
 
 from typing import Any
 
 
 class CourierError(Exception):
-    """Base exception for all FastShip client, HTTP, and transport failures.
+    """Parent of every error raised by this package.
 
-    Capturing optional HTTP status_code, machine-readable API error code, and
-    parsed JSON details lets callers log or handle errors uniformly.
+    Subclassing Exception makes it usable with `raise` and `except`. It is the base
+    class so that one `except CourierError` in cli.main() covers every case below.
+    It also carries extra facts about the failure for logging and decisions.
     """
 
     def __init__(
@@ -27,7 +34,13 @@ class CourierError(Exception):
         code: str | None = None,
         details: Any = None,
     ) -> None:
-        """Initialize error context attributes alongside the base Exception message."""
+        """Store the message plus the extra facts about the failure.
+
+        The sub classes below call this through super().__init__(). The bare `*` in
+        the signature means status_code, code and details must be given by name.
+        status_code is the HTTP number (for example 404). code is the short text the
+        API puts in its error JSON (for example NOT_FOUND). details is any extra JSON.
+        """
         super().__init__(message)
         self.status_code = status_code
         self.code = code
@@ -35,15 +48,25 @@ class CourierError(Exception):
 
 
 class BadRequest(CourierError):
-    """Raised for HTTP 400 malformed or syntactically invalid API requests."""
+    """HTTP 400: the request was malformed.
+
+    Raised by client._raise_api_error(). It is also the fallback for any other 4xx
+    status that has no special class of its own.
+    """
 
 
 class AuthenticationError(CourierError):
-    """Raised for HTTP 401/403 when the Bearer token is missing, invalid, or revoked."""
+    """HTTP 401 or 403: the Bearer token is missing, wrong or no longer allowed.
+
+    Raised by client._raise_api_error(). The fix is on the user side: check the token.
+    """
 
 
 class ShipmentNotFound(CourierError):
-    """Raised for HTTP 404 when the requested shipment AWB does not exist."""
+    """HTTP 404: no shipment exists for the given AWB number.
+
+    Raised by client._raise_api_error() when track() or cancel_shipment() hits a 404.
+    """
 
     def __init__(
         self,
@@ -53,8 +76,14 @@ class ShipmentNotFound(CourierError):
         code: str | None = "NOT_FOUND",
         details: Any = None,
     ) -> None:
-        """Format AWB identifiers cleanly while preserving custom server messages."""
-        # Prefix raw AWB tokens (no spaces) into standard "AWB <id> not found" phrasing.
+        """Build a friendly message and remember the AWB.
+
+        client._raise_api_error() may pass either a bare AWB such as "AWB123" or a
+        full sentence from the server. Both are accepted here, so the code that raises
+        this error stays short. The defaults 404 and NOT_FOUND save the caller typing.
+        """
+        # An AWB has no spaces, so we turn it into "AWB <id> not found".
+        # Anything with a space is already a sentence, so we keep it unchanged.
         msg = (
             f"AWB {awb_or_message} not found"
             if awb_or_message and " " not in awb_or_message
@@ -65,19 +94,32 @@ class ShipmentNotFound(CourierError):
 
 
 class ConflictError(CourierError):
-    """Raised for HTTP 409 when shipment lifecycle state blocks the operation."""
+    """HTTP 409: the parcel is in a state that does not allow this action.
+
+    Raised by client._raise_api_error(). CancellationNotAllowed is a more exact child.
+    """
 
 
 class CancellationNotAllowed(ConflictError):
-    """Raised for HTTP 409 when cancellation is rejected (e.g. ALREADY_PICKED_UP)."""
+    """HTTP 409 for cancel: the parcel can no longer be cancelled.
+
+    Example: the courier already picked it up (code ALREADY_PICKED_UP). It inherits
+    from ConflictError, so `except ConflictError` catches it too.
+    """
 
 
 class ValidationFailed(CourierError):
-    """Raised for HTTP 422 when FastShip rejects request body field values."""
+    """HTTP 422: the JSON was well formed but a field value was rejected.
+
+    Example: a bad pincode inside ShipmentRequest. Raised by client._raise_api_error().
+    """
 
 
 class RateLimited(CourierError):
-    """Raised for HTTP 429 when upstream throttling occurs after retry budget ends."""
+    """HTTP 429: we sent too many requests and FastShip told us to slow down.
+
+    It is raised only after retry.request_with_retry() has used up all its attempts.
+    """
 
     def __init__(
         self,
@@ -88,18 +130,35 @@ class RateLimited(CourierError):
         code: str | None = "RATE_LIMITED",
         details: Any = None,
     ) -> None:
-        """Attach parsed Retry-After duration in seconds alongside the error message."""
+        """Keep the Retry-After wait time next to the normal error facts.
+
+        Retry-After is a response header in which the server says how many seconds to
+        wait before trying again. Callers can read `retry_after` to decide when to
+        retry. It is None when the server did not send the header.
+        """
         super().__init__(message, status_code=status_code, code=code, details=details)
         self.retry_after = retry_after
 
 
 class ServerError(CourierError):
-    """Raised for HTTP 500, 502, 503, and 504 upstream server failures."""
+    """HTTP 5xx: FastShip itself failed.
+
+    Raised by client._raise_api_error() for status 500 and above, once any retries
+    for 502, 503 and 504 are used up.
+    """
 
 
 class UpstreamTimeout(CourierError):
-    """Raised when connect or read timeouts expire on requests.Timeout."""
+    """The connect or read timeout ran out before FastShip answered.
+
+    Raised by retry.request_with_retry() when requests raises requests.Timeout.
+    "Upstream" means the remote server we depend on.
+    """
 
 
 class UpstreamUnavailable(CourierError):
-    """Raised when TCP/DNS connection errors prevent reaching FastShip."""
+    """We could not reach FastShip at all, for example a DNS or connection failure.
+
+    Raised by retry.request_with_retry() for requests.ConnectionError and for other
+    unexpected requests errors.
+    """
