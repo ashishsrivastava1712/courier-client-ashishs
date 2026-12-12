@@ -1,10 +1,12 @@
 """
-Milestone: M4 - Shipment Tracking Models
+Milestone: M5 - Complete FastShip Domain Models
 Author: Ashish Srivastava
 Date: 2026-12-12
 
-Defines typed dataclasses for shipment booking payloads and tracking responses,
-isolating raw API dictionary keys from application callers.
+Defines the typed dataclass contracts mapped to JSON bodies across all FastShip
+endpoints (create, track, list/paginate, update, cancel). Using `@dataclass`
+eliminates boilerplate `__init__` and `__repr__` code while giving `mypy` full
+static field checking across the codebase.
 """
 
 from dataclasses import dataclass
@@ -14,19 +16,20 @@ from decimal import Decimal
 
 @dataclass
 class ShipmentRequest:
-    """Request payload serialized into JSON for POST /shipments."""
+    """JSON body structure sent when booking a parcel via POST /shipments."""
 
     order_id: str
     consignee: str
     phone: str
     pincode: str
     weight_g: int
+    # Decimal preserves exact currency precision before serialization to JSON strings.
     cod_amount: Decimal
 
 
 @dataclass
 class Shipment:
-    """Booked parcel metadata returned after shipment creation or listing."""
+    """Typed shipment record returned by creation, update, and listing endpoints."""
 
     awb: str
     status: str
@@ -35,8 +38,19 @@ class Shipment:
 
 @dataclass
 class Tracking:
-    """Parsed live tracking snapshot returned by FastShipClient.track()."""
+    """Typed tracking state extracted from GET /shipments/{awb} event timelines."""
 
     awb: str
     status: str
     last_event: str
+
+
+@dataclass
+class ShipmentList:
+    """One paginated page of Shipment objects from GET /shipments."""
+
+    shipments: list[Shipment]
+    page: int
+    page_size: int
+    total: int
+    next_page: int | None = None

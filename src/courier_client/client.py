@@ -1,10 +1,11 @@
 """
-Milestone: M4 - Track a Shipment
+Milestone: M5 - List and Cancel Shipments
 Author: Ashish Srivastava
 Date: 2026-12-12
 
-Adds `track(awb)` to retrieve live event milestones for a parcel and translate
-HTTP 404 responses into `ShipmentNotFound` (`errors.py`) and `Tracking` (`models.py`).
+Expands FastShipClient to support all four FastShip REST operations:
+create (`POST /shipments`), track (`GET /shipments/{awb}`), list (`GET /shipments`),
+and cancel (`DELETE /shipments/{awb}`).
 """
 
 from __future__ import annotations
@@ -17,11 +18,11 @@ from typing import Any, Self
 import requests
 
 from .errors import ShipmentNotFound
-from .models import Shipment, ShipmentRequest, Tracking
+from .models import Shipment, ShipmentList, ShipmentRequest, Tracking
 
 
 def _extract_last_event(data: dict[str, Any]) -> str:
-    """Resolve human-readable latest tracking event from either `events` or `last_event`."""
+    """Resolve human-readable latest tracking text from events array or last_event."""
     if "events" in data and isinstance(data["events"], list) and data["events"]:
         latest = data["events"][-1]
         if isinstance(latest, dict):
@@ -32,6 +33,16 @@ def _extract_last_event(data: dict[str, Any]) -> str:
             return note or location or "No tracking events"
         return str(latest)
     return str(data.get("last_event", "No tracking events"))
+
+
+def _parse_shipment(item: dict[str, Any]) -> Shipment:
+    """Convert raw API JSON shipment object into `Shipment` (`models.py`)."""
+    eta_raw = item.get("eta") or item["estimated_delivery"]
+    return Shipment(
+        awb=item["awb"],
+        status=item["status"],
+        eta=date.fromisoformat(eta_raw),
+    )
 
 
 class FastShipClient:
@@ -47,7 +58,7 @@ class FastShipClient:
         token: str | None = None,
         timeout: float | tuple[float, float] = DEFAULT_TIMEOUT,
     ) -> None:
-        """Initialize client session, headers, and explicit connect/read timeout."""
+        """Configure base URL, Bearer authentication, headers, and timeouts."""
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
 
@@ -73,11 +84,11 @@ class FastShipClient:
         base_url: str = DEFAULT_BASE_URL,
         timeout: float | tuple[float, float] = DEFAULT_TIMEOUT,
     ) -> FastShipClient:
-        """Factory helper reading FASTSHIP_TOKEN from environment variables."""
+        """Create a client using FASTSHIP_TOKEN from environment variables."""
         return cls(base_url=base_url, timeout=timeout)
 
     def get_masked_token(self) -> str:
-        """Return masked token indicator safe for terminal printing."""
+        """Return a fixed masked string for safe logging."""
         return "********"
 
     def close(self) -> None:
@@ -85,11 +96,11 @@ class FastShipClient:
         self.session.close()
 
     def __enter__(self) -> Self:
-        """Enter context manager block returning self."""
+        """Support `with FastShipClient(...) as client:` context manager protocol."""
         return self
 
     def __exit__(self, *args: object) -> None:
-        """Ensure requests.Session closes when leaving the `with` block."""
+        """Close the HTTP session when exiting a `with` statement."""
         self.close()
 
     def create_shipment(
@@ -97,7 +108,7 @@ class FastShipClient:
         request: ShipmentRequest,
         idempotency_key: str,
     ) -> Shipment:
-        """Send POST /shipments with `ShipmentRequest` JSON and Idempotency-Key."""
+        """Book a parcel via POST /shipments using `ShipmentRequest` (`models.py`)."""
         payload = asdict(request)
         payload["cod_amount"] = str(request.cod_amount)
 
@@ -113,20 +124,10 @@ class FastShipClient:
                 f"Expected HTTP 201, received {response.status_code}",
                 response=response,
             )
-
-        data = response.json()
-        eta_raw = data.get("eta") or data["estimated_delivery"]
-        return Shipment(
-            awb=data["awb"],
-            status=data["status"],
-            eta=date.fromisoformat(eta_raw),
-        )
+        return _parse_shipment(response.json())
 
     def track(self, awb: str) -> Tracking:
-        """Fetch GET /shipments/{awb} and map JSON payload into `Tracking` (`models.py`).
-
-        Raises `ShipmentNotFound` (`errors.py`) when FastShip responds HTTP 404.
-        """
+        """Fetch live status via GET /shipments/{awb} returning `Tracking` (`models.py`)."""
         response = self.session.get(
             f"{self.base_url}/shipments/{awb}",
             timeout=self.timeout,
@@ -140,3 +141,45 @@ class FastShipClient:
             status=data["status"],
             last_event=_extract_last_event(data),
         )
+
+    def list_shipments(
+        self,
+        status: str | None = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> ShipmentList:
+        """Retrieve one paginated page via GET /shipments returning `ShipmentList`."""
+        params: dict[str, Any] = {"page": page, "page_size": page_size}
+        if status is not None:
+            params["status"] = status
+
+        response = self.session.get(
+            f"{self.base_url}/shipments",
+            params=params,
+            timeout=self.timeout,
+        )
+        response.raise_for_status()
+        data = response.json()
+        raw_items = data.get("items")
+        if raw_items is None:
+            raw_items = data.get("shipments", [])
+        shipments = [_parse_shipment(item) for item in raw_items]
+        return ShipmentList(
+            shipments=shipments,
+            page=data.get("page", page),
+            page_size=data.get("page_size", page_size),
+            total=data.get("total", len(shipments)),
+            next_page=data.get("next_page"),
+        )
+
+    def cancel_shipment(self, awb: str) -> bool:
+        """Cancel a parcel via DELETE /shipments/{awb}, safely handling 204 empty body."""
+        response = self.session.delete(
+            f"{self.base_url}/shipments/{awb}",
+            timeout=self.timeout,
+        )
+        if response.status_code == 404:
+            raise ShipmentNotFound(awb)
+        response.raise_for_status()
+        # HTTP 204 No Content has no JSON body; return True instead of calling .json().
+        return response.status_code in (200, 204)
