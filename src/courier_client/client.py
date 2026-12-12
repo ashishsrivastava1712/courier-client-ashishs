@@ -1,17 +1,18 @@
 """
-Milestone: M6 - Centralized HTTP Status Checking & Error Mapping
+Milestone: M7 - Retries and Exponential Backoff Integration
 Author: Ashish Srivastava
 Date: 2026-12-12
 
-Refactors all endpoint methods (`create_shipment`, `track`, `list_shipments`,
-`update_address`, `cancel_shipment`) to funnel HTTP execution through a single
-`_request()` bottleneck and `_raise_api_error()` translator, guaranteeing uniform
-`CourierError` subclasses (`errors.py`) across the entire client.
+Connects `FastShipClient._request()` to `request_with_retry()` (`retry.py`) so every
+outbound call automatically benefits from bounded retries, Retry-After handling,
+and injectable `sleep_func` support without duplicating retry loops per endpoint.
 """
 
 from __future__ import annotations
 
 import os
+import time
+from collections.abc import Callable
 from dataclasses import asdict
 from datetime import date
 from typing import Any, Self
@@ -26,15 +27,14 @@ from .errors import (
     RateLimited,
     ServerError,
     ShipmentNotFound,
-    UpstreamTimeout,
-    UpstreamUnavailable,
     ValidationFailed,
 )
 from .models import Shipment, ShipmentList, ShipmentRequest, Tracking
+from .retry import request_with_retry
 
 
 def _extract_last_event(data: dict[str, Any]) -> str:
-    """Resolve readable latest event description from FastShip response data."""
+    """Resolve readable latest tracking event from response JSON."""
     if "events" in data and isinstance(data["events"], list) and data["events"]:
         latest = data["events"][-1]
         if isinstance(latest, dict):
@@ -48,7 +48,7 @@ def _extract_last_event(data: dict[str, Any]) -> str:
 
 
 def _parse_shipment(item: dict[str, Any]) -> Shipment:
-    """Convert raw dictionary payload into `Shipment` (`models.py`)."""
+    """Parse one FastShip shipment dictionary into `Shipment` (`models.py`)."""
     eta_raw = item.get("eta") or item["estimated_delivery"]
     return Shipment(
         awb=item["awb"],
@@ -58,10 +58,11 @@ def _parse_shipment(item: dict[str, Any]) -> Shipment:
 
 
 class FastShipClient:
-    """Centralized FastShip HTTP SDK handling auth, timeouts, and error translation.
+    """Resilient authenticated HTTP client for FastShip operations.
 
-    Routing every endpoint through `_request()` ensures raw `requests` exceptions
-    never escape to callers and every non-2xx HTTP status becomes a domain error.
+    All public API methods call `_request()`, which delegates network retries to
+    `request_with_retry()` (`retry.py`) and translates non-2xx responses via
+    `_raise_api_error()` into subclasses of `CourierError` (`errors.py`).
     """
 
     DEFAULT_BASE_URL = "https://api.fastship.example/v1"
@@ -73,10 +74,12 @@ class FastShipClient:
         base_url: str = DEFAULT_BASE_URL,
         token: str | None = None,
         timeout: float | tuple[float, float] = DEFAULT_TIMEOUT,
+        sleep_func: Callable[[float], None] = time.sleep,
     ) -> None:
-        """Initialize the reusable requests.Session with Bearer token and defaults."""
+        """Initialize client session, headers, timeout, and injectable sleep handler."""
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.sleep_func = sleep_func
 
         resolved_token = (
             token or os.getenv("FASTSHIP_TOKEN") or os.getenv("FASTSHIP_API_TOKEN")
@@ -99,24 +102,25 @@ class FastShipClient:
         cls,
         base_url: str = DEFAULT_BASE_URL,
         timeout: float | tuple[float, float] = DEFAULT_TIMEOUT,
+        sleep_func: Callable[[float], None] = time.sleep,
     ) -> FastShipClient:
-        """Construct a client reading FASTSHIP_TOKEN from environment variables."""
-        return cls(base_url=base_url, timeout=timeout)
+        """Factory helper reading FASTSHIP_TOKEN from environment variables."""
+        return cls(base_url=base_url, timeout=timeout, sleep_func=sleep_func)
 
     def get_masked_token(self) -> str:
-        """Return masked Bearer token representation safe for display and logs."""
+        """Return fixed masked token text safe for printing and logging."""
         return "********"
 
     def close(self) -> None:
-        """Close underlying HTTP connections held by requests.Session."""
+        """Close the reusable requests.Session connection pool."""
         self.session.close()
 
     def __enter__(self) -> Self:
-        """Enter `with FastShipClient(...) as client:` context block."""
+        """Enter context manager block and return client instance."""
         return self
 
     def __exit__(self, *args: object) -> None:
-        """Close session automatically when exiting a `with` context block."""
+        """Release HTTP session connections on exit from `with` block."""
         self.close()
 
     def _raise_api_error(
@@ -125,11 +129,7 @@ class FastShipClient:
         *,
         awb: str | None = None,
     ) -> None:
-        """Translate HTTP 4xx/5xx responses into domain subclasses from `errors.py`.
-
-        Parses JSON `{"error": {"code": ..., "message": ...}}` when available while
-        safely falling back to plain text if an upstream proxy returns non-JSON HTML.
-        """
+        """Map non-2xx HTTP responses into typed exceptions in `errors.py`."""
         status_code = response.status_code
         error_code: str | None = None
         message = f"FastShip API error (HTTP {status_code})"
@@ -149,7 +149,6 @@ class FastShipClient:
                     )
                     details = payload.get("details")
         except ValueError:
-            # Non-JSON responses (e.g. HTML 502 from proxy) must not raise ValueError.
             body_text = (response.text or "").strip()
             if body_text:
                 message = body_text[:200]
@@ -205,28 +204,20 @@ class FastShipClient:
         path: str,
         *,
         awb: str | None = None,
+        headers: dict[str, str] | None = None,
         **kwargs: Any,
     ) -> requests.Response:
-        """Central HTTP gateway called by every public client operation.
-
-        Wraps `self.session.request()`, catches `requests.Timeout` and
-        `requests.ConnectionError`, and invokes `_raise_api_error()` on non-2xx codes.
-        """
+        """Send one resilient HTTP call via `request_with_retry()` (`retry.py`)."""
         url = f"{self.base_url}{path}"
-        try:
-            response = self.session.request(
-                method=method,
-                url=url,
-                timeout=self.timeout,
-                **kwargs,
-            )
-        except requests.Timeout as exc:
-            raise UpstreamTimeout("FastShip request timed out") from exc
-        except requests.ConnectionError as exc:
-            raise UpstreamUnavailable("Unable to connect to FastShip API") from exc
-        except requests.RequestException as exc:
-            raise UpstreamUnavailable(f"Unexpected HTTP failure: {exc}") from exc
-
+        response = request_with_retry(
+            self.session,
+            method,
+            url,
+            timeout=self.timeout,
+            headers=headers,
+            sleep_func=self.sleep_func,
+            **kwargs,
+        )
         if not response.ok:
             self._raise_api_error(response, awb=awb)
         return response
@@ -236,7 +227,7 @@ class FastShipClient:
         request: ShipmentRequest,
         idempotency_key: str,
     ) -> Shipment:
-        """Book a parcel via POST /shipments using `ShipmentRequest` (`models.py`)."""
+        """Book a shipment via POST /shipments using `ShipmentRequest` (`models.py`)."""
         payload = asdict(request)
         payload["cod_amount"] = str(request.cod_amount)
         response = self._request(
@@ -248,7 +239,7 @@ class FastShipClient:
         return _parse_shipment(response.json())
 
     def track(self, awb: str) -> Tracking:
-        """Track parcel status via GET /shipments/{awb} returning `Tracking` (`models.py`)."""
+        """Fetch live status via GET /shipments/{awb} returning `Tracking` (`models.py`)."""
         response = self._request("GET", f"/shipments/{awb}", awb=awb)
         data = response.json()
         return Tracking(
@@ -263,7 +254,7 @@ class FastShipClient:
         page: int = 1,
         page_size: int = 20,
     ) -> ShipmentList:
-        """Retrieve one paginated page via GET /shipments returning `ShipmentList`."""
+        """Fetch one page via GET /shipments returning `ShipmentList` (`models.py`)."""
         params: dict[str, Any] = {"page": page, "page_size": page_size}
         if status is not None:
             params["status"] = status
@@ -282,6 +273,6 @@ class FastShipClient:
         )
 
     def cancel_shipment(self, awb: str) -> bool:
-        """Cancel a shipment via DELETE /shipments/{awb} handling 204 empty responses."""
+        """Cancel a shipment via DELETE /shipments/{awb}."""
         response = self._request("DELETE", f"/shipments/{awb}", awb=awb)
         return response.status_code in (200, 204)
