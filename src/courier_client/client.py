@@ -1,31 +1,28 @@
 """
-Milestone: M2 - Authenticated Session Client
+Milestone: M3 - Create a Shipment (POST with JSON and Idempotency-Key)
 Author: Ashish Srivastava
-Date: 2026-12-11
+Date: 2026-12-12
 
-Provides FastShipClient, an authenticated HTTP session wrapper that centralizes
-base URL normalization, Bearer token loading, default headers, and connect/read
-timeouts so callers never duplicate raw requests calls across services.
+Extends FastShipClient with typed shipment booking (`create_shipment`) using
+`ShipmentRequest` and `Shipment` from `models.py`.
 """
 
 from __future__ import annotations
 
 import os
+from dataclasses import asdict
+from datetime import date
 from typing import Self
 
 import requests
 
+from .models import Shipment, ShipmentRequest
+
 
 class FastShipClient:
-    """Reusable HTTP client wrapping a persistent requests.Session for FastShip.
-
-    Owning one requests.Session reuses underlying TCP/TLS connections across API
-    calls, attaches Authorization and User-Agent headers consistently, and ensures
-    every outbound call enforces explicit connect and read timeouts.
-    """
+    """Reusable authenticated HTTP client for the FastShip API."""
 
     DEFAULT_BASE_URL = "https://api.fastship.example/v1"
-    # Tuple timeout sets (connect_timeout_seconds, read_timeout_seconds).
     DEFAULT_TIMEOUT: tuple[float, float] = (3.05, 10)
     USER_AGENT = "courier-client/0.1.0"
 
@@ -35,23 +32,17 @@ class FastShipClient:
         token: str | None = None,
         timeout: float | tuple[float, float] = DEFAULT_TIMEOUT,
     ) -> None:
-        """Configure base URL, Bearer credentials, default headers, and session."""
-        # Strip trailing slashes once here so endpoint joins stay clean and uniform.
+        """Initialize the reusable requests.Session with Bearer auth and defaults."""
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
 
-        # Fall back to environment variables when no explicit token argument is passed.
         resolved_token = (
             token or os.getenv("FASTSHIP_TOKEN") or os.getenv("FASTSHIP_API_TOKEN")
         )
         if not resolved_token:
             raise ValueError("FASTSHIP_TOKEN is required")
 
-        # Store token in a name-mangled private attribute (__token) so casual inspection
-        # or serialization does not expose the credential directly.
         self.__token = resolved_token
-
-        # Create one Session to reuse TCP/TLS connections and store shared headers.
         self.session = requests.Session()
         self.session.headers.update(
             {
@@ -67,32 +58,51 @@ class FastShipClient:
         base_url: str = DEFAULT_BASE_URL,
         timeout: float | tuple[float, float] = DEFAULT_TIMEOUT,
     ) -> FastShipClient:
-        """Construct a client reading FASTSHIP_TOKEN from environment variables.
-
-        Using @classmethod receives the class (cls) as its first parameter rather
-        than an instance, providing a clean named factory for callers.
-        """
+        """Build a FastShipClient loading FASTSHIP_TOKEN from environment variables."""
         return cls(base_url=base_url, timeout=timeout)
 
     def get_masked_token(self) -> str:
-        """Return a fixed masked string so tokens are never printed or logged in clear."""
+        """Return masked credentials so raw tokens are never logged or printed."""
         return "********"
 
     def close(self) -> None:
-        """Release underlying connection pool sockets held by requests.Session."""
+        """Close the underlying requests.Session connection pool."""
         self.session.close()
 
     def __enter__(self) -> Self:
-        """Enter a `with FastShipClient(...) as client:` block and return self.
-
-        The `Self` annotation binds the return type to the active subclass.
-        """
+        """Enter the context manager and return this FastShipClient instance."""
         return self
 
     def __exit__(self, *args: object) -> None:
-        """Close the HTTP session automatically when exiting a `with` block."""
+        """Close session resources cleanly on exit from a `with` statement."""
         self.close()
 
-    def __repr__(self) -> str:
-        """Return a safe representation containing base_url without exposing __token."""
-        return f"FastShipClient(base_url={self.base_url!r}, token={self.get_masked_token()!r})"
+    def create_shipment(
+        self,
+        request: ShipmentRequest,
+        idempotency_key: str,
+    ) -> Shipment:
+        """Book a new shipment via POST /shipments using `ShipmentRequest` (`models.py`).
+
+        `asdict(request)` converts the dataclass into a plain dictionary, and
+        converting `cod_amount` to `str` ensures exact decimal JSON serialization.
+        Attaches `Idempotency-Key` so retries never create duplicate parcels.
+        """
+        payload = asdict(request)
+        payload["cod_amount"] = str(request.cod_amount)
+
+        response = self.session.post(
+            f"{self.base_url}/shipments",
+            json=payload,
+            headers={"Idempotency-Key": idempotency_key},
+            timeout=self.timeout,
+        )
+        response.raise_for_status()
+
+        data = response.json()
+        eta_raw = data.get("eta") or data["estimated_delivery"]
+        return Shipment(
+            awb=data["awb"],
+            status=data["status"],
+            eta=date.fromisoformat(eta_raw),
+        )
