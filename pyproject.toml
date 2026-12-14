@@ -11,6 +11,9 @@ dependencies = [
     "requests>=2.32,<3.0",
 ]
 
+[project.scripts]
+courier = "courier_client.cli:main"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
